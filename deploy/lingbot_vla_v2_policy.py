@@ -203,7 +203,8 @@ class LingbotVLAv2Server:
         self.use_length = use_length
         self.chunk_ret = chunk_ret
         self.robot_norm_path = robot_norm_path
-
+        # init timing attribute
+        self.last_timing = {}
         self.task_description = None
 
         self.use_compile = use_compile
@@ -435,6 +436,17 @@ class LingbotVLAv2Server:
     def _infer_batch(self, observations, return_normalized=False):
         if not isinstance(observations, (list, tuple)) or len(observations) == 0:
             raise ValueError("batch observation must be a non-empty list")
+            # ============================================================
+        # Policy total timing
+        # ============================================================
+        policy_start = time.perf_counter()
+
+        # ============================================================
+        # 1. Preprocess
+        # raw observation -> model-ready batched observation
+        # ============================================================
+        pre_start = time.perf_counter()
+
         applied = [self._prepare_model_input(obs) for obs in observations] # bsize, dict{key }
         batch_observation = {}
         for key in applied[0].keys():
@@ -444,6 +456,28 @@ class LingbotVLAv2Server:
                 batch_observation[key] = self._pad_and_stack_tensors(values)
             else:
                 batch_observation[key] = values
+        
+        pre_end = time.perf_counter()
+
+        # ============================================================
+        # 2. Model sampling
+        #
+        # model_wall:
+        # model-ready batch
+        # -> H2D / CUDA launch / model sampling / synchronization
+        #
+        # model_gpu:
+        # CUDA elapsed time of the model sampling stage
+        # ============================================================
+
+        # Prevent previous CUDA work from contaminating this inference.
+        torch.cuda.synchronize()
+        model_wall_start = time.perf_counter()
+
+        gpu_start = torch.cuda.Event(enable_timing=True)
+        gpu_end = torch.cuda.Event(enable_timing=True)
+
+        gpu_start.record()
 
         actions = self.vla.sample_actions_batch(
             batch_observation,
@@ -452,10 +486,52 @@ class LingbotVLAv2Server:
             capture_time=False,
             sample_compile_fn = self.sample_actions_fn,
         )
+       
+        gpu_end.record()
+
+        # Important: wait until GPU work really finishes.
+        torch.cuda.synchronize()
+
+        model_wall_end = time.perf_counter()
+
+        model_gpu_ms = gpu_start.elapsed_time(gpu_end)
+
+        # ============================================================
+        # 3. Postprocess
+        # ============================================================
+        post_start = time.perf_counter()
+
         
         unnormalized_actions = self._unapply_batched_actions(applied, actions)
+
+        post_end = time.perf_counter()
+
+        policy_end = time.perf_counter()
+
+        # ============================================================
+        # Timing results
+        # ============================================================
+        self.last_timing = {
+           "preprocess_ms": (pre_end - pre_start) * 1000.0,
+           "model_gpu_ms": model_gpu_ms,
+           "model_wall_ms": (model_wall_end - model_wall_start) * 1000.0,
+           "postprocess_ms": (post_end - post_start) * 1000.0,
+           "policy_ms": (policy_end - policy_start) * 1000.0,
+        }
+
+        print(
+           "[TIMING] "
+           f"pre={self.last_timing['preprocess_ms']:.3f} ms | "
+           f"model_gpu={self.last_timing['model_gpu_ms']:.3f} ms | "
+           f"model_wall={self.last_timing['model_wall_ms']:.3f} ms | "
+           f"post={self.last_timing['postprocess_ms']:.3f} ms | "
+           f"policy={self.last_timing['policy_ms']:.3f} ms"
+        )
+
+
         if return_normalized:
             return unnormalized_actions, actions
+
         return unnormalized_actions
         
     def infer(self, observation, center_crop=True, return_normalized=False):

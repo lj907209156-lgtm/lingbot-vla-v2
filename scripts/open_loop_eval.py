@@ -5,9 +5,11 @@ import importlib
 import inspect
 import os
 import sys
-
+import csv
+import time
 import numpy as np
 from matplotlib import pyplot as plt
+from datetime import datetime
 
 import torch
 import yaml
@@ -201,85 +203,318 @@ def evaluate_single_trajectory(
     steps=300,
     action_horizon=16,
     save_plot_path=None,
-    max_infer_time = 10
+    max_infer_time=10,
+    metrics_writer=None,
+    metrics_file=None,
 ):
     # Ensure steps doesn't exceed trajectory length
     if LEROBOT_DATASET_API == "v2":
-        start_id, end_id = dataset.episode_data_index['from'][traj_id], dataset.episode_data_index['to'][traj_id]
+        start_id = dataset.episode_data_index["from"][traj_id]
+        end_id = dataset.episode_data_index["to"][traj_id]
     else:
-        start_id, end_id = dataset.meta.episodes[traj_id]["dataset_from_index"], dataset.meta.episodes[traj_id]["dataset_to_index"]
-    
+        start_id = dataset.meta.episodes[traj_id]["dataset_from_index"]
+        end_id = dataset.meta.episodes[traj_id]["dataset_to_index"]
+
     gt_action_across_time = []
     state_joints_across_time = []
-    pred_action_across_time  = []
+    pred_action_across_time = []
 
-    action_features = policy.vla.feature_transform.org_features['actions']
-    state_features = policy.vla.feature_transform.org_features['states']
+    action_features = policy.vla.feature_transform.org_features["actions"]
+    state_features = policy.vla.feature_transform.org_features["states"]
+
+    inference_index = 0
 
     if policy.chunk_ret:
         count = 0
+
         for data_id in range(start_id, end_id, action_horizon):
-            traj, org_traj = prepare_eval_observation(policy, dataset[data_id])
+            # --------------------------------------------------------
+            # Offline data preparation timing
+            # dataset lookup / decoding / eval-observation preparation
+            # --------------------------------------------------------
+            data_start = time.perf_counter()
+
+            traj, org_traj = prepare_eval_observation(
+                policy,
+                dataset[data_id],
+            )
+
+            data_end = time.perf_counter()
+            data_ms = (data_end - data_start) * 1000.0
+
             count += 1
+            inference_index += 1
 
             gt_action_across_time += [
                 np.concatenate(
-                    [to_numpy(org_traj[action_feature])[:action_horizon] for action_feature in action_features],
+                    [
+                        to_numpy(org_traj[action_feature])[:action_horizon]
+                        for action_feature in action_features
+                    ],
                     axis=-1,
                 )
             ]
+
             state_joints_across_time += [
-                np.concatenate([to_numpy(org_traj[state_feature]).reshape(1, -1) for state_feature in state_features], axis=-1)
+                np.concatenate(
+                    [
+                        to_numpy(
+                            org_traj[state_feature]
+                        ).reshape(1, -1)
+                        for state_feature in state_features
+                    ],
+                    axis=-1,
+                )
             ]
 
+            # --------------------------------------------------------
+            # External policy.infer() wall-clock timing
+            # --------------------------------------------------------
+            infer_start_ns = time.time_ns()
+            infer_start_timestamp = datetime.now().isoformat(
+                timespec="milliseconds"
+            )
+            infer_wall_start = time.perf_counter()
+
             preds = policy.infer(traj)
+
+            torch.cuda.synchronize()
+
+            infer_wall_end = time.perf_counter()
+
+            infer_end_timestamp = datetime.now().isoformat(
+                timespec="milliseconds"
+            )
+            infer_end_ns = time.time_ns()
+
+            infer_call_ms = (
+                infer_wall_end - infer_wall_start
+            ) * 1000.0
+
             pred_action_across_time += [
-                np.concatenate([to_numpy(preds[action_feature]) for action_feature in action_features], axis=-1)
+                np.concatenate(
+                    [
+                        to_numpy(preds[action_feature])
+                        for action_feature in action_features
+                    ],
+                    axis=-1,
+                )
             ]
+
+            # --------------------------------------------------------
+            # Save per-inference metrics
+            # --------------------------------------------------------
+            if metrics_writer is not None:
+                timing = getattr(policy, "last_timing", {})
+
+                metrics_writer.writerow({
+                    "infer_start_timestamp": infer_start_timestamp,
+                    "infer_end_timestamp": infer_end_timestamp,
+                    "infer_start_ns": infer_start_ns,
+                    "infer_end_ns": infer_end_ns,
+                    "infer_duration_ns": infer_end_ns - infer_start_ns,
+                    "traj_id": traj_id,
+                    "data_id": data_id,
+                    "inference_index": inference_index,
+                    "batch_size": 1,
+                    "chunk_size": policy.config.chunk_size,
+                    "action_horizon": action_horizon,
+                    "denoise_steps": getattr(
+                        policy.config,
+                        "num_steps",
+                        None,
+                    ),
+                    "use_compile": policy.use_compile,
+                    "use_bf16": policy.use_bf16,
+                    "data_ms": data_ms,
+                    "preprocess_ms": timing.get("preprocess_ms"),
+                    "model_gpu_ms": timing.get("model_gpu_ms"),
+                    "model_wall_ms": timing.get("model_wall_ms"),
+                    "postprocess_ms": timing.get("postprocess_ms"),
+                    "policy_ms": timing.get("policy_ms"),
+                    "infer_call_ms": infer_call_ms,
+                })
+
+                if metrics_file is not None:
+                    metrics_file.flush()
 
             if count >= max_infer_time:
                 break
+
     else:
         max_eval_steps = max_infer_time * action_horizon
-        step_end_id = min(end_id, start_id + max_eval_steps)
+        step_end_id = min(
+            end_id,
+            start_id + max_eval_steps,
+        )
+
         for data_id in range(start_id, step_end_id):
-            traj, org_traj = prepare_eval_observation(policy, dataset[data_id])
+            # --------------------------------------------------------
+            # Offline data preparation timing
+            # --------------------------------------------------------
+            data_start = time.perf_counter()
+
+            traj, org_traj = prepare_eval_observation(
+                policy,
+                dataset[data_id],
+            )
+
+            data_end = time.perf_counter()
+            data_ms = (data_end - data_start) * 1000.0
+
+            inference_index += 1
 
             gt_action_across_time += [
                 np.concatenate(
-                    [to_numpy(org_traj[action_feature])[:1] for action_feature in action_features],
+                    [
+                        to_numpy(org_traj[action_feature])[:1]
+                        for action_feature in action_features
+                    ],
                     axis=-1,
                 )
             ]
+
             state_joints_across_time += [
-                np.concatenate([to_numpy(org_traj[state_feature]).reshape(1, -1) for state_feature in state_features], axis=-1)
+                np.concatenate(
+                    [
+                        to_numpy(
+                            org_traj[state_feature]
+                        ).reshape(1, -1)
+                        for state_feature in state_features
+                    ],
+                    axis=-1,
+                )
             ]
+
+            # --------------------------------------------------------
+            # External policy.infer() wall-clock timing
+            # --------------------------------------------------------
+            infer_start_ns = time.time_ns()
+            infer_start_timestamp = datetime.now().isoformat(
+                timespec="milliseconds"
+            )
+            infer_wall_start = time.perf_counter()
 
             preds = policy.infer(traj)
+
+            torch.cuda.synchronize()
+
+            infer_wall_end = time.perf_counter()
+
+            infer_end_timestamp = datetime.now().isoformat(
+                timespec="milliseconds"
+            )
+            infer_end_ns = time.time_ns()
+
+            infer_call_ms = (
+                infer_wall_end - infer_wall_start
+            ) * 1000.0
+
             pred_action_across_time += [
                 np.concatenate(
-                    [to_numpy(preds[action_feature]).reshape(1, -1) for action_feature in action_features],
+                    [
+                        to_numpy(
+                            preds[action_feature]
+                        ).reshape(1, -1)
+                        for action_feature in action_features
+                    ],
                     axis=-1,
                 )
             ]
-    
-    gt_action_across_time = np.concatenate(gt_action_across_time, axis=0)
-    state_joints_across_time = np.concatenate(state_joints_across_time, axis=0)
-    pred_action_across_time = np.concatenate(pred_action_across_time, axis=0)
-    
-    pred_action_across_time = np.array(pred_action_across_time)
-    assert gt_action_across_time.shape == pred_action_across_time.shape, (
-        f"gt_action: {gt_action_across_time.shape}, pred_action: {pred_action_across_time.shape}"
+
+            if metrics_writer is not None:
+                timing = getattr(policy, "last_timing", {})
+
+                metrics_writer.writerow({
+                    "infer_start_timestamp": infer_start_timestamp,
+                    "infer_end_timestamp": infer_end_timestamp,
+                    "infer_start_ns": infer_start_ns,
+                    "infer_end_ns": infer_end_ns,
+                    "infer_duration_ns": infer_end_ns - infer_start_ns,
+                    "traj_id": traj_id,
+                    "data_id": data_id,
+                    "inference_index": inference_index,
+                    "batch_size": 1,
+                    "chunk_size": policy.config.chunk_size,
+                    "action_horizon": action_horizon,
+                    "denoise_steps": getattr(
+                        policy.config,
+                        "num_steps",
+                        None,
+                    ),
+                    "use_compile": policy.use_compile,
+                    "use_bf16": policy.use_bf16,
+                    "data_ms": data_ms,
+                    "preprocess_ms": timing.get("preprocess_ms"),
+                    "model_gpu_ms": timing.get("model_gpu_ms"),
+                    "model_wall_ms": timing.get("model_wall_ms"),
+                    "postprocess_ms": timing.get("postprocess_ms"),
+                    "policy_ms": timing.get("policy_ms"),
+                    "infer_call_ms": infer_call_ms,
+                })
+
+                if metrics_file is not None:
+                    metrics_file.flush()
+
+    gt_action_across_time = np.concatenate(
+        gt_action_across_time,
+        axis=0,
     )
 
-    # calc MSE and MAE across time
-    mse = np.mean((gt_action_across_time - pred_action_across_time) ** 2)
-    mae = np.mean(np.abs(gt_action_across_time - pred_action_across_time))
-    logging.info(f"Unnormalized Action MSE across single traj: {mse}")
-    logging.info(f"Unnormalized Action MAE across single traj: {mae}")
+    state_joints_across_time = np.concatenate(
+        state_joints_across_time,
+        axis=0,
+    )
 
-    logging.info(f"gt_action_joints vs time {gt_action_across_time.shape}")
-    logging.info(f"pred_action_joints vs time {pred_action_across_time.shape}")
+    pred_action_across_time = np.concatenate(
+        pred_action_across_time,
+        axis=0,
+    )
+
+    pred_action_across_time = np.array(
+        pred_action_across_time
+    )
+
+    assert (
+        gt_action_across_time.shape
+        == pred_action_across_time.shape
+    ), (
+        f"gt_action: {gt_action_across_time.shape}, "
+        f"pred_action: {pred_action_across_time.shape}"
+    )
+
+    # Calc MSE and MAE across time
+    mse = np.mean(
+        (
+            gt_action_across_time
+            - pred_action_across_time
+        ) ** 2
+    )
+
+    mae = np.mean(
+        np.abs(
+            gt_action_across_time
+            - pred_action_across_time
+        )
+    )
+
+    logging.info(
+        f"Unnormalized Action MSE across single traj: {mse}"
+    )
+
+    logging.info(
+        f"Unnormalized Action MAE across single traj: {mae}"
+    )
+
+    logging.info(
+        f"gt_action_joints vs time "
+        f"{gt_action_across_time.shape}"
+    )
+
+    logging.info(
+        f"pred_action_joints vs time "
+        f"{pred_action_across_time.shape}"
+    )
 
     # Plot trajectory results
     plot_trajectory_results(
@@ -287,16 +522,27 @@ def evaluate_single_trajectory(
         gt_action_across_time=gt_action_across_time,
         pred_action_across_time=pred_action_across_time,
         traj_id=traj_id,
-        action_keys=policy.vla.feature_transform.org_features['actions'],
+        action_keys=policy.vla.feature_transform.org_features["actions"],
         action_horizon=action_horizon,
-        save_plot_path=save_plot_path or f"/tmp/open_loop_eval/traj_{traj_id}.jpeg",
+        save_plot_path=(
+            save_plot_path
+            or f"/tmp/open_loop_eval/traj_{traj_id}.jpeg"
+        ),
     )
 
     return mse, mae
 
 
-def main(policy, robo_name, data_root, traj_ids, chunk_size, save_plot_path, max_infer_time):
-
+def main(
+    policy,
+    robo_name,
+    data_root,
+    traj_ids,
+    chunk_size,
+    save_plot_path,
+    max_infer_time,
+    metrics_csv=None,
+):
     policy.data_config.num_episode = None
     policy.data_config.chunk_size = policy.config.chunk_size
 
@@ -304,54 +550,171 @@ def main(policy, robo_name, data_root, traj_ids, chunk_size, save_plot_path, max
     policy.data_config.data_name = robo_name
 
     data_path = Path(data_root)
+
     if data_path.is_absolute() and data_path.exists():
         repo_id = data_path.name
         root = data_path
     else:
         repo_id = data_root
         root = None
-    dataset_meta = LeRobotDatasetMetadata(repo_id, root=root)
+
+    dataset_meta = LeRobotDatasetMetadata(
+        repo_id,
+        root=root,
+    )
+
     delta_timestamps = {}
-    for action_feature in policy.vla.feature_transform.org_features['actions']:
-        delta_timestamps[action_feature] = [t / dataset_meta.fps for t in range(policy.config.chunk_size)]
-    dataset = LeRobotDataset(repo_id, root=root, delta_timestamps=delta_timestamps)
+
+    for action_feature in (
+        policy.vla.feature_transform.org_features["actions"]
+    ):
+        delta_timestamps[action_feature] = [
+            t / dataset_meta.fps
+            for t in range(policy.config.chunk_size)
+        ]
+
+    dataset = LeRobotDataset(
+        repo_id,
+        root=root,
+        delta_timestamps=delta_timestamps,
+    )
+
     print(f"Dataset length: {len(dataset)}")
-    logging.info(f"Running evaluation on trajectories: {traj_ids}")
+
+    logging.info(
+        f"Running evaluation on trajectories: {traj_ids}"
+    )
+
+    # ============================================================
+    # CSV metrics setup
+    # ============================================================
+    metrics_file = None
+    metrics_writer = None
+
+    if metrics_csv is not None:
+        metrics_path = Path(metrics_csv)
+
+        metrics_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        metrics_file = open(
+            metrics_path,
+            "w",
+            newline="",
+        )
+
+        fieldnames = [
+            "infer_start_timestamp",
+            "infer_end_timestamp",
+            "infer_start_ns",
+            "infer_end_ns",
+            "infer_duration_ns",
+            "traj_id",
+            "data_id",
+            "inference_index",
+            "batch_size",
+            "chunk_size",
+            "action_horizon",
+            "denoise_steps",
+            "use_compile",
+            "use_bf16",
+            "data_ms",
+            "preprocess_ms",
+            "model_gpu_ms",
+            "model_wall_ms",
+            "postprocess_ms",
+            "policy_ms",
+            "infer_call_ms",
+        ]
+
+        metrics_writer = csv.DictWriter(
+            metrics_file,
+            fieldnames=fieldnames,
+        )
+
+        metrics_writer.writeheader()
+        metrics_file.flush()
+
+        print(
+            f"Saving inference metrics to: "
+            f"{metrics_path}"
+        )
 
     all_mse = []
     all_mae = []
 
-    for traj_id in traj_ids:
-        if LEROBOT_DATASET_API == "v2":
-            valid_episode_ids = dataset.meta.episodes.keys()
+    try:
+        for traj_id in traj_ids:
+            if LEROBOT_DATASET_API == "v2":
+                valid_episode_ids = dataset.meta.episodes.keys()
+            else:
+                valid_episode_ids = (
+                    dataset.meta.episodes["episode_index"]
+                )
+
+            if traj_id not in valid_episode_ids:
+                logging.warning(
+                    f"Trajectory ID {traj_id} is out of range. "
+                    f"Skipping."
+                )
+                continue
+
+            print(f"Running trajectory: {traj_id}")
+
+            policy.reset(robo_name)
+
+            mse, mae = evaluate_single_trajectory(
+                policy,
+                dataset,
+                traj_id,
+                save_plot_path=os.path.join(
+                    save_plot_path,
+                    f"{traj_id}.png",
+                ),
+                action_horizon=chunk_size,
+                max_infer_time=max_infer_time,
+                metrics_writer=metrics_writer,
+                metrics_file=metrics_file,
+            )
+
+            print(
+                f"MSE for trajectory {traj_id}: {mse}, "
+                f"MAE: {mae}"
+            )
+
+            all_mse.append(mse)
+            all_mae.append(mae)
+
+        if all_mse:
+            avg_mse = np.mean(
+                np.array(all_mse)
+            )
+
+            avg_mae = np.mean(
+                np.array(all_mae)
+            )
+
+            print(
+                f"Average MSE across all trajs: "
+                f"{avg_mse}"
+            )
+
+            print(
+                f"Average MAE across all trajs: "
+                f"{avg_mae}"
+            )
+
         else:
-            valid_episode_ids = dataset.meta.episodes["episode_index"]
+            logging.info(
+                "No valid trajectories were evaluated."
+            )
 
-        if traj_id not in valid_episode_ids:
-            logging.warning(f"Trajectory ID {traj_id} is out of range. Skipping.")
-            continue
+    finally:
+        if metrics_file is not None:
+            metrics_file.close()
 
-        print(f"Running trajectory: {traj_id}")
-        policy.reset(robo_name)
-        mse, mae = evaluate_single_trajectory(
-            policy,
-            dataset,
-            traj_id,
-            save_plot_path=os.path.join(save_plot_path,f'{traj_id}.png'),
-            action_horizon=chunk_size,
-            max_infer_time=max_infer_time,
-        )
-        print(f"MSE for trajectory {traj_id}: {mse}, MAE: {mae}")
-        all_mse.append(mse)
-        all_mae.append(mae)
-
-    if all_mse:
-        avg_mse = np.mean(np.array(all_mse))
-        avg_mae = np.mean(np.array(all_mae))
-        print(f"Average MSE across all trajs: {avg_mse}")
-        print(f"Average MAE across all trajs: {avg_mae}")
-    else:
-        logging.info("No valid trajectories were evaluated.")
     logging.info("Done")
 
 
@@ -383,6 +746,16 @@ if __name__ == "__main__":
 
     parser.add_argument('--save_plot_path', type=str, default='./open_loop_test/')
     parser.add_argument('--use_bf16', action='store_true', help='use bfloat16 to reduce GPU memory')
+    #add csv argument
+    parser.add_argument(
+        "--metrics_csv",
+        type=str,
+        default=None,
+        help=(
+            "Optional path to save per-inference "
+            "timing metrics as CSV."
+        ),
+    )
     args = parser.parse_args()
 
     os.makedirs(args.save_plot_path, exist_ok=True)
@@ -408,4 +781,4 @@ if __name__ == "__main__":
     data_path = args.data_path if args.data_path is not None else model.data_config.train_path
     
     model.reset(args.robo_name)
-    main(model, args.robo_name, data_path, traj_ids, args.use_length, args.save_plot_path, args.max_infer_time)
+    main(model,args.robo_name,data_path,traj_ids,args.use_length,args.save_plot_path,args.max_infer_time,metrics_csv=args.metrics_csv)   
